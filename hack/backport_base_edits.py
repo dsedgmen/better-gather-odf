@@ -13,6 +13,7 @@ should stop the backport rather than be committed half-edited.
 from __future__ import annotations
 
 import pathlib
+import re
 import sys
 
 import yaml
@@ -27,6 +28,22 @@ def replace(text, old, new, what):
 def patch_makefile(version):
     p = pathlib.Path("Makefile")
     s = p.read_text()
+
+    # Idempotent: a prior run (or a branch that already carries the UBI9
+    # targets) only needs the image tag pinned to this version.
+    if f"BG_BASE_IMAGE ?= better-gather-odf-base:{version}\n" in s and ".PHONY: image-base\n" in s:
+        p.write_text(s)
+        return
+
+    if "BG_BASE_IMAGE ?=" in s:
+        s = replace(
+            s,
+            s[s.index("BG_BASE_IMAGE ?=") :].split("\n", 1)[0] + "\n",
+            f"BG_BASE_IMAGE ?= better-gather-odf-base:{version}\n",
+            "Makefile BG_BASE_IMAGE pin",
+        )
+        p.write_text(s)
+        return
 
     s = replace(
         s,
@@ -75,73 +92,104 @@ def patch_makefile(version):
 
 
 def patch_workflow(version):
+    """Adapt ci.yml for this release.
+
+    Two shapes show up:
+
+    1. Legacy (pre-UBI9): still references PUBLIC_BASE. Rewrite in full.
+    2. Already migrated: backport.sh copies main's ci.yml, which already
+       builds from UBI9 but tags the base `:ci`. Pin that tag to this
+       release version and stop.
+    """
     p = pathlib.Path(".github/workflows/ci.yml")
     s = p.read_text()
+    want = f"  BASE_IMAGE: localhost:5000/better-gather-odf-base:{version}\n"
 
-    s = replace(
-        s,
-        "  PUBLIC_BASE: quay.io/ocs-dev/ocs-must-gather:latest\n",
-        "  # Built here from UBI9 rather than pulled: no public must-gather image\n"
-        "  # has been rebuilt recently enough to ship on.\n"
-        "  #\n"
-        "  # Via a scratch registry on the runner, not a bare local tag: buildx's\n"
-        "  # docker-container driver has its own image store and cannot see what\n"
-        "  # `--load` put in the docker daemon, so the overlay's FROM would be\n"
-        "  # resolved against Docker Hub and fail.\n"
-        f"  BASE_IMAGE: localhost:5000/better-gather-odf-base:{version}\n"
-        "  MAX_BASE_AGE_DAYS: \"60\"\n",
-        "ci.yml PUBLIC_BASE",
-    )
+    if "  PUBLIC_BASE: quay.io/ocs-dev/ocs-must-gather:latest\n" in s:
+        s = replace(
+            s,
+            "  PUBLIC_BASE: quay.io/ocs-dev/ocs-must-gather:latest\n",
+            "  # Built here from UBI9 rather than pulled: no public must-gather image\n"
+            "  # has been rebuilt recently enough to ship on.\n"
+            "  #\n"
+            "  # Via a scratch registry on the runner, not a bare local tag: buildx's\n"
+            "  # docker-container driver has its own image store and cannot see what\n"
+            "  # `--load` put in the docker daemon, so the overlay's FROM would be\n"
+            "  # resolved against Docker Hub and fail.\n"
+            + want
+            + "  MAX_BASE_AGE_DAYS: \"60\"\n",
+            "ci.yml PUBLIC_BASE",
+        )
 
-    s = replace(
-        s,
-        "    steps:\n"
-        "      - uses: actions/checkout@v4\n"
-        "\n"
-        "      - uses: docker/setup-buildx-action@v3\n",
-        "    services:\n"
-        "      # Somewhere for the base image to live between the two builds below.\n"
-        "      # Thrown away with the runner; nothing is published from here.\n"
-        "      registry:\n"
-        "        image: registry:2\n"
-        "        ports:\n"
-        "          - 5000:5000\n"
-        "\n"
-        "    steps:\n"
-        "      - uses: actions/checkout@v4\n"
-        "\n"
-        "      - uses: docker/setup-buildx-action@v3\n"
-        "        with:\n"
-        "          # So the builder container can reach the registry service on\n"
-        "          # localhost:5000. BuildKit treats localhost registries as plain\n"
-        "          # HTTP, so no certificate wrangling is needed.\n"
-        "          driver-opts: network=host\n"
-        "\n"
-        f"      - name: Build a {version} base from UBI9\n"
-        "        # No credentials needed, and rebuilt continuously upstream, unlike\n"
-        "        # every public must-gather image. oc is pinned to this branch's\n"
-        "        # minor so the image ships a matching client.\n"
-        "        run: |\n"
-        "          docker buildx build \\\n"
-        "            --platform \"$PLATFORMS\" \\\n"
-        "            -f Dockerfile.base \\\n"
-        "            -t \"$BASE_IMAGE\" \\\n"
-        "            --push .\n"
-        "\n"
-        "      - name: Refuse to ship on a stale base\n"
-        "        run: |\n"
-        "          ./hack/check-base.sh --max-age \"$MAX_BASE_AGE_DAYS\" \\\n"
-        "            registry.access.redhat.com/ubi9/ubi-minimal:latest\n",
-        "ci.yml steps",
-    )
+        s = replace(
+            s,
+            "    steps:\n"
+            "      - uses: actions/checkout@v4\n"
+            "\n"
+            "      - uses: docker/setup-buildx-action@v3\n",
+            "    services:\n"
+            "      # Somewhere for the base image to live between the two builds below.\n"
+            "      # Thrown away with the runner; nothing is published from here.\n"
+            "      registry:\n"
+            "        image: registry:2\n"
+            "        ports:\n"
+            "          - 5000:5000\n"
+            "\n"
+            "    steps:\n"
+            "      - uses: actions/checkout@v4\n"
+            "\n"
+            "      - uses: docker/setup-buildx-action@v3\n"
+            "        with:\n"
+            "          # So the builder container can reach the registry service on\n"
+            "          # localhost:5000. BuildKit treats localhost registries as plain\n"
+            "          # HTTP, so no certificate wrangling is needed.\n"
+            "          driver-opts: network=host\n"
+            "\n"
+            f"      - name: Build a {version} base from UBI9\n"
+            "        # No credentials needed, and rebuilt continuously upstream, unlike\n"
+            "        # every public must-gather image. oc is pinned to this branch's\n"
+            "        # minor so the image ships a matching client.\n"
+            "        run: |\n"
+            "          docker buildx build \\\n"
+            "            --platform \"$PLATFORMS\" \\\n"
+            "            -f Dockerfile.base \\\n"
+            "            -t \"$BASE_IMAGE\" \\\n"
+            "            --push .\n"
+            "\n"
+            "      - name: Refuse to ship on a stale base\n"
+            "        run: |\n"
+            "          ./hack/check-base.sh --max-age \"$MAX_BASE_AGE_DAYS\" \\\n"
+            "            registry.access.redhat.com/ubi9/ubi-minimal:latest\n",
+            "ci.yml steps",
+        )
 
-    s = replace(
-        s,
-        '            --build-arg BASE="$PUBLIC_BASE" \\',
-        '            --build-arg BASE="$BASE_IMAGE" \\\n'
-        '            --build-arg BASE_BUILT="$(date -u +%Y-%m-%d)" \\',
-        "ci.yml build args",
-    )
+        s = replace(
+            s,
+            '            --build-arg BASE="$PUBLIC_BASE" \\',
+            '            --build-arg BASE="$BASE_IMAGE" \\\n'
+            '            --build-arg BASE_BUILT="$(date -u +%Y-%m-%d)" \\',
+            "ci.yml build args",
+        )
+    elif "  BASE_IMAGE: localhost:5000/better-gather-odf-base:" in s:
+        # main's workflow, copied by backport.sh. Retarget :ci (or any other
+        # tag) to this release so the published image builds on a matching base.
+        new_s, n = re.subn(
+            r"  BASE_IMAGE: localhost:5000/better-gather-odf-base:\S+\n",
+            want,
+            s,
+            count=1,
+        )
+        if n != 1:
+            raise SystemExit("backport_base_edits: ci.yml BASE_IMAGE: pin failed")
+        s = new_s
+        s = s.replace(
+            "      - name: Build a current base from UBI9\n",
+            f"      - name: Build a {version} base from UBI9\n",
+        )
+    else:
+        raise SystemExit(
+            "backport_base_edits: ci.yml: neither PUBLIC_BASE nor BASE_IMAGE found"
+        )
 
     if "PUBLIC_BASE" in s:
         raise SystemExit("backport_base_edits: PUBLIC_BASE still referenced")

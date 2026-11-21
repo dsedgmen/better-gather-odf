@@ -120,10 +120,20 @@ push_branch() {
 refresh_release() {
 	local version="$1"
 	local branch="release-${version}"
+	local rc=0
+	# Each helper checks out the release branch and may leave the worktree
+	# there (especially on failure). Return to main between steps so the
+	# next helper script is still on disk — release branches do not carry
+	# backport-base.sh / backport-disclaimer.sh.
 	log "Refreshing ${branch} from upstream/${branch}"
-	./hack/backport.sh "${version}"
-	./hack/backport-base.sh --onto-head "${branch}"
-	./hack/backport-disclaimer.sh --onto-head "${branch}"
+	./hack/backport.sh "${version}" || return 1
+	git checkout -q main
+	./hack/backport-base.sh --onto-head "${branch}" || rc=1
+	git checkout -q main
+	[[ "${rc}" -eq 0 ]] || return "${rc}"
+	./hack/backport-disclaimer.sh --onto-head "${branch}" || rc=1
+	git checkout -q main
+	return "${rc}"
 }
 
 sync_main() {
