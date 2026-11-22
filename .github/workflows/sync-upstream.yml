@@ -36,6 +36,11 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
+      # backport_base_edits.py / backport_disclaimer_edits.py validate YAML
+      # with PyYAML; ubuntu-latest does not ship it.
+      - name: Install PyYAML
+        run: pip3 install --user PyYAML
+
       - name: Sync with upstream
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -89,12 +89,15 @@ open_issue() {
 		log "DRY-RUN: would open issue: ${title}"
 		return 0
 	fi
-	# Avoid duplicates for the same title while open.
-	local existing
+	# Avoid duplicates for the same title while open. Listing is best-effort:
+	# a failed search must not block creating the issue (that hid earlier
+	# sync failures with no trail).
+	local existing=""
 	existing="$(gh issue list --state open --label "${LABEL}" --search "in:title ${title}" \
-		--json number,title --jq ".[] | select(.title == \"${title}\") | .number" | head -1)"
+		--json number,title --jq ".[] | select(.title == \"${title}\") | .number" 2>/dev/null \
+		| head -1 || true)"
 	if [[ -n "${existing}" ]]; then
-		gh issue comment "${existing}" --body "${body}" >/dev/null
+		gh issue comment "${existing}" --body "${body}" >/dev/null || true
 		log "Commented on issue #${existing}: ${title}"
 	else
 		local url
